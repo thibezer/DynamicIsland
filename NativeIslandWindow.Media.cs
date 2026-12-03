@@ -212,6 +212,8 @@ namespace DynamicIslandWindows
                         AnimateTextChange(txtMiniTitle, state.Title);
                         AnimateTextChange(txtMiniSubtitle, state.Subtitle);
 
+                        _thumbAnimGen++;
+                        miniThumbBorder.BeginAnimation(UIElement.OpacityProperty, null);
                         miniThumbBorder.Background = new SolidColorBrush(Color.FromRgb(0x3A, 0x3A, 0x3C));
                         miniThumbBorder.Visibility = Visibility.Collapsed;
                         txtMiniIcon.Visibility = Visibility.Visible;
@@ -234,6 +236,8 @@ namespace DynamicIslandWindows
 
         private void UseDefaultMediaIcon()
         {
+            _thumbAnimGen++;
+            miniThumbBorder.BeginAnimation(UIElement.OpacityProperty, null);
             miniThumbBorder.Background = new SolidColorBrush(Color.FromRgb(0x3A, 0x3A, 0x3C));
             miniThumbBorder.Visibility = Visibility.Collapsed;
             txtMiniIcon.Visibility = Visibility.Visible;
@@ -298,14 +302,22 @@ namespace DynamicIslandWindows
             return width;
         }
 
+        private int _thumbAnimGen = 0;
+
         /// <summary>
         /// Faz um crossfade e scale suave na imagem de thumbnail do tocador de mídia
         /// </summary>
         private void AnimateThumbnailChange(BitmapImage newThumbnail)
         {
-            var fadeOut = new DoubleAnimation(1, 0, TimeSpan.FromMilliseconds(100));
+            int gen = ++_thumbAnimGen;
+            miniThumbBorder.BeginAnimation(UIElement.OpacityProperty, null);
+
+            var fadeOut = new DoubleAnimation(miniThumbBorder.Visibility == Visibility.Visible ? miniThumbBorder.Opacity : 0, 0, TimeSpan.FromMilliseconds(100));
             fadeOut.Completed += (s, e) =>
             {
+                if (_thumbAnimGen != gen)
+                    return;
+
                 miniThumbBorder.Background = new ImageBrush(newThumbnail) 
                 { 
                     Stretch = Stretch.UniformToFill 

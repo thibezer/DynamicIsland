@@ -59,6 +59,8 @@ namespace DynamicIslandWindows.Services
 
         // Os eventos do GSMTC chegam em threads de background, enquanto GetCurrentStateAsync roda na UI
         private readonly object _sessionLock = new();
+        private long _sessionGeneration = 0;
+        private long _mediaPropsGeneration = 0;
 
         // Cache de metadados e imagem de música
         private string _cachedMusicTitle = string.Empty;
@@ -124,7 +126,8 @@ namespace DynamicIslandWindows.Services
 
         private void OnCurrentSessionChanged(GlobalSystemMediaTransportControlsSessionManager sender, CurrentSessionChangedEventArgs args)
         {
-            UpdateCurrentSession();
+            // Força a atualização mesmo se o novo player tiver o mesmo SourceAppUserModelId (ex.: outra aba/instância)
+            UpdateCurrentSession(force: true);
             StateChanged?.Invoke(this, EventArgs.Empty);
         }
 
@@ -183,6 +186,15 @@ namespace DynamicIslandWindows.Services
             }
 
             _currentSession = newSession;
+            _sessionGeneration++;
+            _mediaPropsGeneration++;
+
+            // Limpa o cache da sessão anterior para evitar misturar título/capa entre mídias distintas
+            _cachedMusicTitle = string.Empty;
+            _cachedMusicArtist = string.Empty;
+            _cachedMusicThumbnailBytes = null;
+            _noThumbnailAvailable = false;
+            _cachedMusicIsPlaying = false;
 
             // Inscrever na nova sessão
             if (_currentSession != null)
@@ -202,18 +214,31 @@ namespace DynamicIslandWindows.Services
 
         private void OnSessionPlaybackInfoChanged(GlobalSystemMediaTransportControlsSession sender, PlaybackInfoChangedEventArgs args)
         {
+            lock (_sessionLock)
+            {
+                if (_disposed || !ReferenceEquals(sender, _currentSession)) return;
+            }
             StateChanged?.Invoke(this, EventArgs.Empty);
         }
 
         private void OnSessionMediaPropertiesChanged(GlobalSystemMediaTransportControlsSession sender, MediaPropertiesChangedEventArgs args)
         {
-            _cachedMusicThumbnailBytes = null;
-            _noThumbnailAvailable = false;
+            lock (_sessionLock)
+            {
+                if (_disposed || !ReferenceEquals(sender, _currentSession)) return;
+                _mediaPropsGeneration++;
+                _cachedMusicThumbnailBytes = null;
+                _noThumbnailAvailable = false;
+            }
             StateChanged?.Invoke(this, EventArgs.Empty);
         }
 
         private void OnSessionTimelinePropertiesChanged(GlobalSystemMediaTransportControlsSession sender, TimelinePropertiesChangedEventArgs args)
         {
+            lock (_sessionLock)
+            {
+                if (_disposed || !ReferenceEquals(sender, _currentSession)) return;
+            }
             StateChanged?.Invoke(this, EventArgs.Empty);
         }
 
@@ -230,10 +255,37 @@ namespace DynamicIslandWindows.Services
                 await EnsureSessionManagerAsync();
                 UpdateCurrentSession();
 
-                GlobalSystemMediaTransportControlsSession? session;
-                lock (_sessionLock) { session = _currentSession; }
-                if (session != null)
+                for (int attempt = 0; attempt < 3; attempt++)
                 {
+                    GlobalSystemMediaTransportControlsSession? session;
+                    long capturedSessionGen;
+                    long capturedPropsGen;
+                    string cachedTitle;
+                    string cachedArtist;
+                    byte[]? cachedThumb;
+                    bool noThumb;
+
+                    lock (_sessionLock)
+                    {
+                        session = _currentSession;
+                        capturedSessionGen = _sessionGeneration;
+                        capturedPropsGen = _mediaPropsGeneration;
+                        cachedTitle = _cachedMusicTitle;
+                        cachedArtist = _cachedMusicArtist;
+                        cachedThumb = _cachedMusicThumbnailBytes;
+                        noThumb = _noThumbnailAvailable;
+                    }
+
+                    if (session == null)
+                    {
+                        state.Mode = MediaMode.Notification;
+                        var (notifTitle, notifContent, appIconBytes) = await GetLatestNotificationAsync();
+                        state.Title = notifTitle;
+                        state.Subtitle = notifContent;
+                        state.ThumbnailBytes = appIconBytes;
+                        break;
+                    }
+
                     GlobalSystemMediaTransportControlsSessionPlaybackStatus playbackStatus = GlobalSystemMediaTransportControlsSessionPlaybackStatus.Closed;
                     try
                     {
@@ -274,104 +326,128 @@ namespace DynamicIslandWindows.Services
                         state.Title = notifTitle;
                         state.Subtitle = notifContent;
                         state.ThumbnailBytes = appIconBytes;
+                        break;
+                    }
+
+                    state = new MediaNotificationState
+                    {
+                        Mode = MediaMode.Music,
+                        IsPlaying = playbackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing
+                    };
+
+                    GlobalSystemMediaTransportControlsSessionMediaProperties? info = null;
+                    try
+                    {
+                        info = await session.TryGetMediaPropertiesAsync()
+                            .AsTask().WaitAsync(TimeSpan.FromMilliseconds(2000));
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.WriteLine($"[MediaNotificationService.GetCurrentStateAsync] TryGetMediaPropertiesAsync: {ex.Message}");
+                    }
+
+                    // Se a sessão mudou durante o await, descarta este resultado e lê a nova sessão
+                    bool sessionChangedDuringAwait;
+                    lock (_sessionLock) { sessionChangedDuringAwait = _sessionGeneration != capturedSessionGen; }
+                    if (sessionChangedDuringAwait && attempt < 2)
+                    {
+                        continue;
+                    }
+
+                    var title = string.IsNullOrEmpty(info?.Title) ? (string.IsNullOrEmpty(cachedTitle) ? "Nenhuma música" : cachedTitle) : info.Title;
+                    var artist = string.IsNullOrEmpty(info?.Artist) ? (string.IsNullOrEmpty(cachedArtist) ? "Nenhum artista" : cachedArtist) : info.Artist;
+
+                    state.Title = title;
+                    state.Subtitle = artist;
+
+                    if (title != cachedTitle || artist != cachedArtist)
+                    {
+                        cachedThumb = null;
+                        noThumb = false;
+                    }
+
+                    byte[]? newThumbBytes = null;
+                    bool newNoThumb = noThumb;
+
+                    if (cachedThumb != null)
+                    {
+                        state.ThumbnailBytes = cachedThumb;
+                    }
+                    else if (!noThumb && info?.Thumbnail != null)
+                    {
+                        try
+                        {
+                            using var stream = await info.Thumbnail.OpenReadAsync()
+                                .AsTask().WaitAsync(TimeSpan.FromMilliseconds(2000));
+                            if (stream.Size > 0)
+                            {
+                                using var inputStream = stream.GetInputStreamAt(0);
+                                using var reader = new Windows.Storage.Streams.DataReader(inputStream);
+                                await reader.LoadAsync((uint)stream.Size)
+                                    .AsTask().WaitAsync(TimeSpan.FromMilliseconds(2000));
+                                byte[] bytes = new byte[stream.Size];
+                                reader.ReadBytes(bytes);
+                                state.ThumbnailBytes = bytes;
+                                newThumbBytes = bytes;
+                            }
+                            else
+                            {
+                                newNoThumb = true;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Debug.WriteLine($"[MediaNotificationService.GetCurrentStateAsync] ThumbnailRead: {ex.Message}");
+                        }
                     }
                     else
                     {
-                        state.Mode = MediaMode.Music;
-                        state.IsPlaying = playbackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+                        newNoThumb = true;
+                    }
 
-                        GlobalSystemMediaTransportControlsSessionMediaProperties? info = null;
-                        try
+                    // Só atualiza o cache compartilhado se continuarmos na mesma sessão e geração de propriedades
+                    bool canCommitCache;
+                    lock (_sessionLock)
+                    {
+                        sessionChangedDuringAwait = _sessionGeneration != capturedSessionGen;
+                        canCommitCache = !sessionChangedDuringAwait && _mediaPropsGeneration == capturedPropsGen;
+                        if (canCommitCache)
                         {
-                            info = await session.TryGetMediaPropertiesAsync()
-                                .AsTask().WaitAsync(TimeSpan.FromMilliseconds(2000));
-                        }
-                        catch (Exception ex)
-                        {
-                            Debug.WriteLine($"[MediaNotificationService.GetCurrentStateAsync] TryGetMediaPropertiesAsync: {ex.Message}");
-                        }
-
-                        var title = string.IsNullOrEmpty(info?.Title) ? (string.IsNullOrEmpty(_cachedMusicTitle) ? "Nenhuma música" : _cachedMusicTitle) : info.Title;
-                        var artist = string.IsNullOrEmpty(info?.Artist) ? (string.IsNullOrEmpty(_cachedMusicArtist) ? "Nenhum artista" : _cachedMusicArtist) : info.Artist;
-
-                        state.Title = title;
-                        state.Subtitle = artist;
-
-                        if (title != _cachedMusicTitle || artist != _cachedMusicArtist)
-                        {
-                            _cachedMusicThumbnailBytes = null;
-                            _noThumbnailAvailable = false;
-                        }
-
-                        if (_cachedMusicThumbnailBytes != null)
-                        {
-                            state.ThumbnailBytes = _cachedMusicThumbnailBytes;
-                        }
-                        else if (!_noThumbnailAvailable && info?.Thumbnail != null)
-                        {
-                            try
-                            {
-                                using var stream = await info.Thumbnail.OpenReadAsync()
-                                    .AsTask().WaitAsync(TimeSpan.FromMilliseconds(2000));
-                                if (stream.Size > 0)
-                                {
-                                    using var inputStream = stream.GetInputStreamAt(0);
-                                    using var reader = new Windows.Storage.Streams.DataReader(inputStream);
-                                    await reader.LoadAsync((uint)stream.Size)
-                                        .AsTask().WaitAsync(TimeSpan.FromMilliseconds(2000));
-                                    byte[] bytes = new byte[stream.Size];
-                                    reader.ReadBytes(bytes);
-                                    state.ThumbnailBytes = bytes;
-                                    _cachedMusicThumbnailBytes = bytes;
-                                }
-                                else
-                                {
-                                    _noThumbnailAvailable = true;
-                                }
-                            }
-                            catch (Exception ex)
-                            {
-                                Debug.WriteLine($"[MediaNotificationService.GetCurrentStateAsync] ThumbnailRead: {ex.Message}");
-                            }
-                        }
-                        else
-                        {
-                            _noThumbnailAvailable = true;
-                        }
-
-                        _cachedMusicTitle = title;
-                        _cachedMusicArtist = artist;
-                        _cachedMusicIsPlaying = state.IsPlaying;
-
-                        try
-                        {
-                            var timeline = session.GetTimelineProperties();
-                            if (timeline != null && timeline.EndTime > timeline.StartTime)
-                            {
-                                var duration = timeline.EndTime - timeline.StartTime;
-                                var pos = timeline.Position - timeline.StartTime;
-                                if (pos < TimeSpan.Zero) pos = TimeSpan.Zero;
-                                if (pos > duration) pos = duration;
-
-                                state.Duration = duration;
-                                state.Position = pos;
-                                state.LastUpdatedTime = timeline.LastUpdatedTime;
-                                state.HasTimeline = true;
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            Debug.WriteLine($"[MediaNotificationService.GetCurrentStateAsync] Timeline: {ex.Message}");
+                            _cachedMusicTitle = title;
+                            _cachedMusicArtist = artist;
+                            _cachedMusicIsPlaying = state.IsPlaying;
+                            _cachedMusicThumbnailBytes = state.ThumbnailBytes ?? newThumbBytes;
+                            _noThumbnailAvailable = newNoThumb;
                         }
                     }
-                }
-                else
-                {
-                    state.Mode = MediaMode.Notification;
-                    var (notifTitle, notifContent, appIconBytes) = await GetLatestNotificationAsync();
-                    state.Title = notifTitle;
-                    state.Subtitle = notifContent;
-                    state.ThumbnailBytes = appIconBytes;
+
+                    if (sessionChangedDuringAwait && attempt < 2)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        var timeline = session.GetTimelineProperties();
+                        if (timeline != null && timeline.EndTime > timeline.StartTime)
+                        {
+                            var duration = timeline.EndTime - timeline.StartTime;
+                            var pos = timeline.Position - timeline.StartTime;
+                            if (pos < TimeSpan.Zero) pos = TimeSpan.Zero;
+                            if (pos > duration) pos = duration;
+
+                            state.Duration = duration;
+                            state.Position = pos;
+                            state.LastUpdatedTime = timeline.LastUpdatedTime;
+                            state.HasTimeline = true;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.WriteLine($"[MediaNotificationService.GetCurrentStateAsync] Timeline: {ex.Message}");
+                    }
+
+                    break;
                 }
             }
             catch (Exception ex)
