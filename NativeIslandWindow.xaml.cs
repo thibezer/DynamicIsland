@@ -834,7 +834,7 @@ namespace DynamicIslandWindows
 
             // Conteúdo expandido entra com slide-up e fade-in escalonado (delayMs: 70)
             // Sem slide: o conteúdo só faz fade depois que a forma já cresceu (evita texto "duplicado")
-            AnimatePanelIn(expandedIslandPanel, slideDistance: 0, delayMs: 120, fadeMs: 260);
+            AnimatePanelIn(expandedIslandPanel, slideDistance: 0, delayMs: 110, fadeMs: 260, scaleFrom: 0.96);
         }
 
         private double CalculateContentHeight(FrameworkElement? contentPanel, double extraOffset = 0.0)
@@ -883,7 +883,7 @@ namespace DynamicIslandWindows
             wifiPasswordPanel.Visibility = Visibility.Collapsed;
 
             // Fade-out rápido dos painéis para transição limpa
-            AnimatePanelOut(expandedIslandPanel, ClearExpandedPanelCache);
+            AnimatePanelOut(expandedIslandPanel, ClearExpandedPanelCache, scaleTo: 0.96);
             AnimatePanelOut(appearancePanel);
             AnimatePanelOut(wifiPanel);
 
@@ -937,37 +937,61 @@ namespace DynamicIslandWindows
         }
 
         // ─── Utilitários de Animação Avançada ────────────────────────────────────
-        private void AnimatePanelIn(FrameworkElement? panel, double slideDistance = 15, int delayMs = 60, int fadeMs = 220)
+        private static (ScaleTransform scale, TranslateTransform translate) EnsurePanelTransforms(FrameworkElement panel)
+        {
+            if (panel.RenderTransform is TransformGroup g && g.Children.Count == 2
+                && g.Children[0] is ScaleTransform sc && g.Children[1] is TranslateTransform tr)
+                return (sc, tr);
+
+            var scale = new ScaleTransform(1, 1);
+            var translate = new TranslateTransform();
+            panel.RenderTransformOrigin = new Point(0.5, 0);
+            panel.RenderTransform = new TransformGroup { Children = { scale, translate } };
+            return (scale, translate);
+        }
+
+        private void AnimatePanelIn(FrameworkElement? panel, double slideDistance = 15, int delayMs = 60, int fadeMs = 220, double scaleFrom = 1.0)
         {
             if (panel == null) return;
             panel.BeginAnimation(UIElement.OpacityProperty, null);
             panel.Visibility = Visibility.Visible;
             panel.Opacity = 0;
-            
-            if (!(panel.RenderTransform is TranslateTransform))
-                panel.RenderTransform = new TranslateTransform();
-            
-            var translate = (TranslateTransform)panel.RenderTransform;
+
+            var (scale, translate) = EnsurePanelTransforms(panel);
             translate.BeginAnimation(TranslateTransform.YProperty, null);
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
             translate.Y = slideDistance;
-            
+            scale.ScaleX = scale.ScaleY = scaleFrom;
+
+            TimeSpan? begin = delayMs > 0 ? TimeSpan.FromMilliseconds(delayMs) : null;
+
             var fadeIn = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(fadeMs))
             {
                 EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
-                BeginTime = delayMs > 0 ? TimeSpan.FromMilliseconds(delayMs) : null
+                BeginTime = begin
             };
-            
-            var slideUp = new DoubleAnimation(slideDistance, 0, TimeSpan.FromMilliseconds(280))
-            {
-                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
-                BeginTime = delayMs > 0 ? TimeSpan.FromMilliseconds(delayMs) : null
-            };
-            
             panel.BeginAnimation(UIElement.OpacityProperty, fadeIn);
-            translate.BeginAnimation(TranslateTransform.YProperty, slideUp);
+
+            // Mola suave (sem overshoot perceptível) para slide e escala: mesmo "feeling" da casca
+            if (slideDistance != 0)
+            {
+                var spring = new SpringEase { DampingRatio = 0.9, Response = 0.40 };
+                translate.BeginAnimation(TranslateTransform.YProperty,
+                    new DoubleAnimation(slideDistance, 0, spring.GetSettleTime()) { EasingFunction = spring, BeginTime = begin });
+            }
+            if (scaleFrom != 1.0)
+            {
+                var spring = new SpringEase { DampingRatio = 0.88, Response = 0.42 };
+                var dur = spring.GetSettleTime();
+                scale.BeginAnimation(ScaleTransform.ScaleXProperty,
+                    new DoubleAnimation(scaleFrom, 1, dur) { EasingFunction = spring, BeginTime = begin });
+                scale.BeginAnimation(ScaleTransform.ScaleYProperty,
+                    new DoubleAnimation(scaleFrom, 1, dur) { EasingFunction = spring, BeginTime = begin });
+            }
         }
 
-        private void AnimatePanelOut(FrameworkElement? panel, Action? onCompleted = null)
+        private void AnimatePanelOut(FrameworkElement? panel, Action? onCompleted = null, double scaleTo = 1.0)
         {
             if (panel == null)
             {
@@ -982,19 +1006,37 @@ namespace DynamicIslandWindows
             }
 
             double startOpacity = panel.Opacity > 0 ? panel.Opacity : 1.0;
-            var fadeOut = new DoubleAnimation(startOpacity, 0, TimeSpan.FromMilliseconds(120))
+            var fadeOut = new DoubleAnimation(startOpacity, 0, TimeSpan.FromMilliseconds(110))
             {
                 EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
             };
-            
+
+            ScaleTransform? scale = null;
+            if (scaleTo != 1.0)
+            {
+                (scale, _) = EnsurePanelTransforms(panel);
+                var shrink = new DoubleAnimation(scale.ScaleX, scaleTo, TimeSpan.FromMilliseconds(160))
+                {
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+                };
+                scale.BeginAnimation(ScaleTransform.ScaleXProperty, shrink);
+                scale.BeginAnimation(ScaleTransform.ScaleYProperty, shrink.Clone());
+            }
+
             fadeOut.Completed += (s, e) =>
             {
                 panel.Visibility = Visibility.Collapsed;
                 panel.BeginAnimation(UIElement.OpacityProperty, null);
                 panel.Opacity = 1;
+                if (scale != null)
+                {
+                    scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                    scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                    scale.ScaleX = scale.ScaleY = 1;
+                }
                 onCompleted?.Invoke();
             };
-            
+
             panel.BeginAnimation(UIElement.OpacityProperty, fadeOut);
         }
 
