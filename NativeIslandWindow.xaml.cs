@@ -210,6 +210,7 @@ namespace DynamicIslandWindows
             SetupTimersAndEvents();
             
             Loaded += Window_Loaded;
+            Loaded += (_, _) => AnimationLab.TryAttach(this);
         }
 
         private bool _hasLoaded = false;
@@ -726,20 +727,9 @@ namespace DynamicIslandWindows
                 islandBorder.CornerRadius = new CornerRadius(22.5);
             }
 
-            if (onCompleted != null)
-            {
-                if (widthDuration >= heightDuration)
-                {
-                    widthAnim.Completed += (s, e) => onCompleted();
-                }
-                else
-                {
-                    heightAnim.Completed += (s, e) => onCompleted();
-                }
-            }
-
-            islandBorder.BeginAnimation(Border.WidthProperty,  widthAnim);
-            islandBorder.BeginAnimation(Border.HeightProperty, heightAnim);
+            bool widthLast = widthDuration >= heightDuration;
+            AnimationLab.Begin(islandBorder, Border.WidthProperty,  widthAnim,  widthLast ? onCompleted : null);
+            AnimationLab.Begin(islandBorder, Border.HeightProperty, heightAnim, widthLast ? null : onCompleted);
         }
 
         private static void AnimateColor(
@@ -777,6 +767,7 @@ namespace DynamicIslandWindows
 
         private void OpenIsland()
         {
+            if (AnimationLab.Blocked) return;
             EnsureTopmost();
             if (_isDropZoneActive) DeactivateDropMode();
             _isIslandOpen = true;
@@ -829,7 +820,7 @@ namespace DynamicIslandWindows
                     BeginTime = TimeSpan.FromMilliseconds(120),
                     EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
                 };
-                islandSeparator.BeginAnimation(UIElement.OpacityProperty, fadeInSep);
+                AnimationLab.Begin(islandSeparator, UIElement.OpacityProperty, fadeInSep);
             }
 
             // Conteúdo expandido entra com slide-up e fade-in escalonado (delayMs: 70)
@@ -870,6 +861,7 @@ namespace DynamicIslandWindows
 
         private void CloseIsland(string reason = "Não especificado")
         {
+            if (AnimationLab.Blocked) return;
             if (_isIslandOpen)
             {
                 IslandLogger.LogIslandCollapse(reason);
@@ -893,8 +885,8 @@ namespace DynamicIslandWindows
                 {
                     EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
                 };
-                fadeOutSep.Completed += (s, e) => islandSeparator.Visibility = Visibility.Collapsed;
-                islandSeparator.BeginAnimation(UIElement.OpacityProperty, fadeOutSep);
+                AnimationLab.Begin(islandSeparator, UIElement.OpacityProperty, fadeOutSep,
+                    () => islandSeparator.Visibility = Visibility.Collapsed);
             }
             if (dropZonePanel != null) dropZonePanel.Visibility = Visibility.Collapsed;
 
@@ -971,22 +963,22 @@ namespace DynamicIslandWindows
                 EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
                 BeginTime = begin
             };
-            panel.BeginAnimation(UIElement.OpacityProperty, fadeIn);
+            AnimationLab.Begin(panel, UIElement.OpacityProperty, fadeIn);
 
             // Mola suave (sem overshoot perceptível) para slide e escala: mesmo "feeling" da casca
             if (slideDistance != 0)
             {
                 var spring = new SpringEase { DampingRatio = 0.9, Response = 0.40 };
-                translate.BeginAnimation(TranslateTransform.YProperty,
+                AnimationLab.Begin(translate, TranslateTransform.YProperty,
                     new DoubleAnimation(slideDistance, 0, spring.GetSettleTime()) { EasingFunction = spring, BeginTime = begin });
             }
             if (scaleFrom != 1.0)
             {
                 var spring = new SpringEase { DampingRatio = 0.88, Response = 0.42 };
                 var dur = spring.GetSettleTime();
-                scale.BeginAnimation(ScaleTransform.ScaleXProperty,
+                AnimationLab.Begin(scale, ScaleTransform.ScaleXProperty,
                     new DoubleAnimation(scaleFrom, 1, dur) { EasingFunction = spring, BeginTime = begin });
-                scale.BeginAnimation(ScaleTransform.ScaleYProperty,
+                AnimationLab.Begin(scale, ScaleTransform.ScaleYProperty,
                     new DoubleAnimation(scaleFrom, 1, dur) { EasingFunction = spring, BeginTime = begin });
             }
         }
@@ -1019,11 +1011,11 @@ namespace DynamicIslandWindows
                 {
                     EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
                 };
-                scale.BeginAnimation(ScaleTransform.ScaleXProperty, shrink);
-                scale.BeginAnimation(ScaleTransform.ScaleYProperty, shrink.Clone());
+                AnimationLab.Begin(scale, ScaleTransform.ScaleXProperty, shrink);
+                AnimationLab.Begin(scale, ScaleTransform.ScaleYProperty, shrink.Clone());
             }
 
-            fadeOut.Completed += (s, e) =>
+            Action finishOut = () =>
             {
                 panel.Visibility = Visibility.Collapsed;
                 panel.BeginAnimation(UIElement.OpacityProperty, null);
@@ -1037,7 +1029,7 @@ namespace DynamicIslandWindows
                 onCompleted?.Invoke();
             };
 
-            panel.BeginAnimation(UIElement.OpacityProperty, fadeOut);
+            AnimationLab.Begin(panel, UIElement.OpacityProperty, fadeOut, finishOut);
         }
 
         // ─── Hooks do Win32 contra Win+D ──────────────────────────────────────────
