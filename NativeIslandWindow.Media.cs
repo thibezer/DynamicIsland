@@ -647,6 +647,8 @@ namespace DynamicIslandWindows
         private DispatcherTimer? _visualizerTimer;
         private MMDeviceEnumerator? _meterEnumerator;
         private MMDevice? _meterDevice;
+        private AudioEndpointNotificationClient? _meterNotificationClient;
+        private volatile bool _meterDeviceDirty = false;
         private float _peakTracker = 0.1f;
         private float _prevMaster = 0f;
         private double _curBar1 = RestBarHeight;
@@ -812,10 +814,22 @@ namespace DynamicIslandWindows
 
             try
             {
-                if (_meterDevice == null)
+                if (_meterDeviceDirty || _meterDevice == null)
                 {
-                    _meterEnumerator ??= new MMDeviceEnumerator();
+                    _meterDeviceDirty = false;
+                    try { _meterDevice?.Dispose(); } catch { }
+                    _meterDevice = null;
+
+                    if (_meterEnumerator == null)
+                    {
+                        _meterEnumerator = new MMDeviceEnumerator();
+                        _meterNotificationClient = new AudioEndpointNotificationClient(() => _meterDeviceDirty = true);
+                        _meterEnumerator.RegisterEndpointNotificationCallback(_meterNotificationClient);
+                    }
+
                     _meterDevice = _meterEnumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                    _peakTracker = 0.1f;
+                    _prevMaster = 0f;
                 }
 
                 var meter = _meterDevice?.AudioMeterInformation;
@@ -895,6 +909,38 @@ private static void StopWaveBar(Border bar, double restH)
             bar.BeginAnimation(FrameworkElement.HeightProperty, settle);
         }
 
+        private sealed class AudioEndpointNotificationClient : NAudio.CoreAudioApi.Interfaces.IMMNotificationClient
+        {
+            private readonly Action _onRenderDeviceChanged;
+
+            public AudioEndpointNotificationClient(Action onRenderDeviceChanged)
+            {
+                _onRenderDeviceChanged = onRenderDeviceChanged;
+            }
+
+            public void OnDefaultDeviceChanged(DataFlow flow, Role role, string defaultDeviceId)
+            {
+                if (flow == DataFlow.Render && (role == Role.Multimedia || role == Role.Console))
+                {
+                    _onRenderDeviceChanged();
+                }
+            }
+
+            public void OnDeviceStateChanged(string deviceId, DeviceState newState)
+            {
+                _onRenderDeviceChanged();
+            }
+
+            public void OnDeviceAdded(string pwstrDeviceId) { }
+
+            public void OnDeviceRemoved(string deviceId)
+            {
+                _onRenderDeviceChanged();
+            }
+
+            public void OnPropertyValueChanged(string pwstrDeviceId, PropertyKey key) { }
+        }
+
         private void DisposeMedia()
         {
             CancelThumbDrag();
@@ -903,6 +949,11 @@ private static void StopWaveBar(Border bar, double restH)
             {
                 _mediaProgressTimer?.Stop();
                 _visualizerTimer?.Stop();
+                if (_meterEnumerator != null && _meterNotificationClient != null)
+                {
+                    try { _meterEnumerator.UnregisterEndpointNotificationCallback(_meterNotificationClient); } catch { }
+                    _meterNotificationClient = null;
+                }
                 _meterDevice?.Dispose();
                 _meterEnumerator?.Dispose();
             }
